@@ -30,6 +30,7 @@ lxml = ["lxml>=5"]
 test = ["pytest>=8"]
 
 [project.scripts]
+exml2conll = "exmldoc.exml2conll:main"
 exml2cqp = "exmldoc.exml2cqp:main"
 exml2cqp-registry = "exmldoc.exml2cqp:write_cqp_entry"
 

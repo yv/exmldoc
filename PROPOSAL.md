@@ -448,6 +448,13 @@ Notable departures from the proposal text, all in the direction of "one place do
 * `exml2cqp` keeps `ExportToCQP(opts)` (getopt-style pairs) for compatibility; `main()` and
   `write_cqp_entry()` use `argparse`. `exml_lint_main()` is now 20 lines on top of
   `XMLCorpusReader` + `write_corpus_xml` instead of a third streaming implementation.
+* **`exml2conll` came back** as a working module (asked for in review): the old file imported
+  a module `exml` that never existed and wrote a four-column pseudo-CoNLL, so the format was
+  rebuilt on `read_trees_exml()` as proper CoNLL-U with `# sent_id` / `# text`, ten columns,
+  HEAD/DEPREL from `dephead`/`deprel` and a `--no-deps` switch; `exml2conll` is a console
+  script and a directory input yields one `<name>.conllu` per `<name>.exml.xml`. Terminal
+  spans now also get their end position (`[start, None]` was left over from the streaming
+  reader).
 * `assert` used as input validation became `ValueError` (reader, JSON insert, `add_terminal`,
   `replace_terminal`, `check_roots`/`check_nodes`, `check_node_table`, `postprocess_doc`,
   `process_schema`, `check_interface`, edge `set_edges`). Internal invariants (one stack check

@@ -85,6 +85,8 @@ class TestEXML(unittest.TestCase):
         self.assertEqual(
             [t.word for t in doc.w_objs[5:11]],
             'No object has an ID .'.split())
+        self.assertEqual(doc.w_objs[3].span, [3, 4],
+                         'terminals should carry a complete span')
         # a word that is not covered by any markable must not confuse the
         # range queries (it used to crash inline_events)
         self.assertEqual(

@@ -1640,6 +1640,8 @@ class XMLCorpusReader(object):
                         markable_stack.append((schema, obj))
             elif evt == 'end':
                 if elem.tag == 'word':
+                    if doc.w_objs:
+                        doc.w_objs[-1].span[1] = cur_pos + 1
                     cur_pos += 1
                 elif elem.tag == 'body':
                     # wrap up any loose ends, then hand out what is left

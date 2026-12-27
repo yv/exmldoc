@@ -79,11 +79,34 @@ of the document; ``doc.clear_markables(start, end)`` drops a text once you are d
 ``doc.inline_events(start, end)`` yields the SAX-like ``('start', ...)`` / ``('terminal', ...)``
 / ``('end', ...)`` events that the XML writer and the CQP exporter both consume.
 
+CoNLL-U
+-------
+
+``exml2conll`` writes CoNLL-U (https://universaldependencies.org/format.html), with
+``# sent_id``/``# text`` comments and the ten columns per token (FORM, LEMMA, UPOS from
+``form``/``lemma``/``pos``, FEATS from ``morph``, HEAD/DEPREL from ``dephead``/``deprel``):
+
+.. code-block:: python
+
+  from exmldoc.exml2conll import ExportToCoNLL
+
+  with open('corpus.conllu', 'w', encoding='utf-8') as f_out:
+      ExportToCoNLL().write_conll('file.exml.xml', f_out, doc_id='file')
+
+  # or one sentence at a time, without reading the whole document
+  ExportToCoNLL().write_sentence(tree, f_out)
+
+Without dependency information (``want_deps=False`` or ``--no-deps``) the HEAD and DEPREL
+columns stay empty (``_``).
+
 Command line
 ------------
 
   ``python -m exmldoc IN.exml.xml OUT.exml.xml``
       read an EXML file and write it back in normal form
+
+  ``exml2conll [-o out.conllu] IN.exml.xml``
+      write CoNLL-U; for a directory, one ``<name>.conllu`` per ``<name>.exml.xml``
 
   ``exml2cqp [-S text] [-o out.txt] IN.exml.xml``
       write CQP-style columns (word, pos, lemma, morph) and S-attribute markup
