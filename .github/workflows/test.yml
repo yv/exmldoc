@@ -1,0 +1,35 @@
+name: test
+
+on: [push, pull_request, workflow_dispatch]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    continue-on-error: ${{ matrix.python == '3.15t' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.12", "3.13", "3.14", "3.15", "3.15t"]
+        parser: ["stdlib", "lxml"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+          allow-prereleases: true
+      - name: install
+        run: |
+          python -m pip install --upgrade pip
+          if [ "${{ matrix.parser }}" = "lxml" ]; then
+            python -m pip install -e ".[lxml,test]"
+          else
+            python -m pip install -e ".[test]"
+          fi
+      - name: test (pytest)
+        env:
+          PYTHONWARNINGS: error::SyntaxWarning,error::DeprecationWarning::exmldoc
+        run: pytest -q
+      - name: test (unittest, installed package)
+        env:
+          PYTHONWARNINGS: error::SyntaxWarning,error::DeprecationWarning::exmldoc
+        run: python -m unittest discover -s src/exmldoc/tests -t src
