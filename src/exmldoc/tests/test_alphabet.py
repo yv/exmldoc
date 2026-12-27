@@ -16,3 +16,6 @@ class TestAlphabet(unittest.TestCase):
                          'length should be last index plus one')
         self.assertEqual(list(alph), [1, 'a', (1, 2)],
                          'iteration should return objects in the correct order')
+        self.assertEqual(alph.get_sym(idx3), (1, 2),
+                         'get_sym should invert the indexing')
+        self.assertEqual(alph.words, [1, 'a', (1, 2)])

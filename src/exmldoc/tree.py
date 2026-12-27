@@ -1,6 +1,5 @@
-from __future__ import print_function
-import sys
 import re
+import sys
 
 unwanted_mrg = re.compile(r"([^A-Za-z0-9\x80-\xff\-_])")
 
@@ -32,8 +31,8 @@ def determine_tokenspan(node):
         if not node.children:
             raise ValueError('NT Node %s#%s has no children' % (
                 node.cat, node.id))
-        node.start = min(map(lambda x: x.start, node.children))
-        node.end = max(map(lambda x: x.end, node.children))
+        node.start = min(child.start for child in node.children)
+        node.end = max(child.end for child in node.children)
 
 
 class Tree(object):
@@ -54,18 +53,6 @@ class Tree(object):
 
        The encoding for any (non-unicode) string values in the tree's nodes
     '''
-    __slots__ = ['node_table', 'roots', 'terminals', 'encoding',
-                 '__dict__']
-
-    def __getstate__(self):
-        return (self.node_table,
-                self.roots,
-                self.terminals,
-                self.__dict__)
-
-    def __setstate__(self, state):
-        self.node_table, self.roots, self.terminals, self.__dict__ = state
-
     def __init__(self):
         self.node_table = {}
         self.roots = []
@@ -95,44 +82,48 @@ class Tree(object):
 
     def determine_tokenspan_all(self):
         "determines the tokenspan for all nodes and sorts children accordingly"
-        def by_pos(a, b):
-            return cmp(a.start, b.start)
         try:
             for node in self.bottomup_enumeration():
                 determine_tokenspan(node)
-                node.children.sort(by_pos)
-        except:
+                node.children.sort(key=lambda n: n.start)
+        except Exception:
             print("In tree: %s" %
                   (getattr(self, 'sent_no', '???'),), file=sys.stderr)
             raise
-        self.roots.sort(by_pos)
+        self.roots.sort(key=lambda n: n.start)
 
     def check_roots(self):
         for n in self.roots:
-            assert n.parent is None, (repr(n), getattr(self, 'sent_no', None))
+            if n.parent is not None:
+                raise ValueError('root %r has a parent in sentence %s' % (
+                    n, getattr(self, 'sent_no', None)))
             self.check_nodes(n, [])
 
     def check_nodes(self, node, parents):
         if node.parent is None:
-            assert parents == [], (repr(node), getattr(self, 'sent_no', None))
-        else:
-            assert node.parent == parents[-1], (repr(node),
-                                                getattr(self, 'sent_no', None))
-
+            if parents:
+                raise ValueError('node %r has no parent in sentence %s' % (
+                    node, getattr(self, 'sent_no', None)))
+        elif node.parent is not parents[-1]:
+            raise ValueError('bad parent link from %r to %r in sentence %s' % (
+                node, node.parent, getattr(self, 'sent_no', None)))
         parents.append(node)
         for n in node.children:
-            assert not n in parents
+            if n in parents:
+                raise ValueError('cycle through %r in sentence %s' % (
+                    n, getattr(self, 'sent_no', None)))
             self.check_nodes(n, parents)
         del parents[-1]
 
     def check_node_table(self):
-        for k, n in self.node_table.iteritems():
-            assert n.id == k
+        for k, n in self.node_table.items():
+            if n.id != k:
+                raise ValueError('node table: node %r has id %r' % (n, n.id))
 
     def renumber_ids(self, nodes=None, start=500):
         """gives ids to all nonterminal nodes."""
         pos = start
-        if nodes == None:
+        if nodes is None:
             # renumber all IDs and clear out node_table
             self.node_table = {}
             nodes = self.roots
@@ -145,18 +136,6 @@ class Tree(object):
                 self.node_table[n.id] = n
         return pos
 
-    def check_nodetable(self):
-        for key in self.node_table:
-            if self.node_table[key].id != key:
-                raise "Nodetable: node %s(%r) has id %s" % (key,
-                                                            self.node_table[key], self.node_table[key].id)
-            assert self.node_table[key].id == key
-            if self.node_table[key].parent == None:
-                assert self.node_table[key] in self.roots
-            else:
-                parent = self.node_table[key].parent
-                assert self.node_table[parent.id] == parent
-
     def discontinuity(self, nodes, index, sent_node):
         """returns True iff there is a discontinuity between
         the Nth and the N+1th member of nodes, ignoring
@@ -168,7 +147,7 @@ class Tree(object):
             self.terminals[nodes[index + 1].start]))
         for n in self.terminals[nodes[index].end:nodes[index + 1].start]:
             n1 = n
-            while n1 != None:
+            while n1 is not None:
                 if n1 == sent_node:
                     return True
                 n1 = n1.parent

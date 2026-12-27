@@ -6,49 +6,44 @@ the object model for corpus schemata, functions to write out corpora
 in XML and JSON formats, and functions to read single documents or corpora
 in JSON format.
 """
-from __future__ import print_function
-
-import sys
-import re
-from isounidecode.unidecode import unidecode
-from collections import OrderedDict, defaultdict
+import functools
 import gzip
-from sortedcontainers import SortedDict
-from xml.sax.saxutils import quoteattr, escape
-import simplejson as json
+import itertools
+import json
+import logging
+import os
+import sys
+from collections import defaultdict
+from itertools import islice
+from xml.sax.saxutils import quoteattr
 
-try:
+try:  # lxml copes with slightly broken EXML, the stdlib parser is fast
     import lxml.etree as etree
+
     have_lxml = True
 except ImportError:
-    import xml.etree.cElementTree as etree
+    import xml.etree.ElementTree as etree
+
     have_lxml = False
 
-
-
 from . import tree
-from .topsort import topsort
 from .alphabet import PythonAlphabet
+from .index import MarkableIndex
+from .text import normalize_string, unidecode
+from .topsort import topsort
 
-__version__ = "2014-07-08"
+__version__ = "2.0.0"
 __author__ = "Yannick Versley / Univ. Heidelberg"
 
-if sys.version_info.major >= 3:
-    intern = sys.intern
-    xrange = range
-    unicode = str
-    islice = slice
-else:
-    from itertools import izip, islice
-
-class _EmptyClass:
-    pass
-
-warn_undeclared = set()
+logger = logging.getLogger(__name__)
 
 QNAME_XML_ID = '{http://www.w3.org/XML/1998/namespace}id'
 
-TEMP_ID = 0
+
+@functools.lru_cache(maxsize=None)
+def _warn_once(message):
+    """Report a schema/format problem once per run, not once per element."""
+    logger.warning("%s", message)
 
 
 def create_id(prefix, alphabet):
@@ -88,8 +83,7 @@ class TextAttribute:
         return 'STRING'
 
     def describe_schema(self, f, encoding=None):
-        open_tag(f, 'text-attr', [('name', self.name)],
-                 indent=2, encoding=encoding)
+        open_tag(f, 'text-attr', [('name', self.name)], indent=2)
         f.write('/>\n')
 
 
@@ -111,15 +105,13 @@ class EnumAttribute(TextAttribute):
             self.descriptions[name] = description
 
     def describe_schema(self, f, encoding=None):
-        open_tag(f, 'enum-attr', [('name', self.name)],
-                 indent=2, encoding=encoding)
+        open_tag(f, 'enum-attr', [('name', self.name)], indent=2)
         f.write('>\n')
         for val in self.alphabet.words:
             atts = [('name', val)]
             if val in self.descriptions:
                 atts.append(('description', self.descriptions[val]))
-            open_tag(f, 'val', atts,
-                     indent=3, encoding=encoding)
+            open_tag(f, 'val', atts, indent=3)
             f.write('/>\n')
         f.write('  </enum-attr>\n')
 
@@ -143,7 +135,7 @@ class RefAttribute:
         if restriction is None or restriction == 'none':
             self.restriction = None
         else:
-            self.restriction = intern(restriction)
+            self.restriction = sys.intern(restriction)
         self.restrict_target = restrict_target
 
     def map_attr(self, val, doc):
@@ -153,20 +145,19 @@ class RefAttribute:
         return doc.object_by_id[val]
 
     def get_updown(self, obj, doc, result):
-        if self.restriction is 'down':
+        if self.restriction == 'down':
             other_obj = getattr(obj, self.prop_name)
             if other_obj is not None:
                 result.append((doc.get_obj_id(obj),
                                doc.get_obj_id(other_obj)))
-        elif self.restriction is 'up':
+        elif self.restriction == 'up':
             other_obj = getattr(obj, self.prop_name)
             if other_obj is not None:
                 result.append((doc.get_obj_id(other_obj),
                                doc.get_obj_id(obj)))
 
     def describe_schema(self, f, encoding=None):
-        open_tag(f, 'node-ref', [('name', self.name)],
-                 indent=2, encoding=encoding)
+        open_tag(f, 'node-ref', [('name', self.name)], indent=2)
         f.write('/>\n')
 
     def get_kind(self):
@@ -199,20 +190,19 @@ class IDRefAttribute:
         return val
 
     def get_updown(self, obj, doc, result):
-        if self.restriction is 'down':
+        if self.restriction == 'down':
             other = getattr(obj, self.prop_name)
             if other is not None:
                 result.append((doc.get_obj_id(obj),
                                other))
-        elif self.restriction is 'up':
+        elif self.restriction == 'up':
             other = getattr(obj, self.prop_name)
             if other is not None:
                 result.append((other,
                                doc.get_obj_id(obj)))
 
     def describe_schema(self, f, encoding=None):
-        open_tag(f, 'node-ref', [('name', self.name)],
-                 indent=2, encoding=encoding)
+        open_tag(f, 'node-ref', [('name', self.name)], indent=2)
         f.write('/>\n')
 
     def get_kind(self):
@@ -240,7 +230,7 @@ class MarkableSchema:
 
     def serialize_object(self, obj, doc, force_ids=True):
         span = obj.span
-        attr_d = OrderedDict()
+        attr_d = {}
         if force_ids or hasattr(obj, 'xml_id'):
             oid = doc.get_obj_id(obj)
             attr_d['xml:id'] = oid
@@ -255,8 +245,8 @@ class MarkableSchema:
         for edge_schema in self.edges:
             edgelist = edge_schema.get_edges(obj, doc)
             for edgevals in edgelist:
-                attr_e = OrderedDict()
-                for (att, val) in izip(edge_schema.attributes, edgevals):
+                attr_e = {}
+                for (att, val) in zip(edge_schema.attributes, edgevals):
                     if val is not None:
                         attr_e[att.name] = att.map_attr(val, doc)
                 edges.append((edge_schema.name, attr_e))
@@ -343,10 +333,10 @@ class MarkableSchema:
         attrs = [('name', self.name)]
         if self.locality is not None:
             attrs.append(('locality', self.locality))
-        open_tag(f, 'node', attrs, 1, encoding=encoding)
+        open_tag(f, 'node', attrs, 1)
         f.write('>\n')
         for att in self.attributes:
-            att.describe_schema(f, encoding=encoding)
+            att.describe_schema(f)
         f.write(' </node>\n')
         for edge_schema in self.edges:
             if edge_schema.name not in edges:
@@ -363,7 +353,7 @@ class MarkableSchema:
                 elif tp == 'edge':
                     att = self.edge_by_name(part)
                 else:
-                    assert False, tp
+                    raise ValueError('unknown interface part type %r' % (tp,))
                 result.append((tp, att))
             except KeyError:
                 print("No %s" % (part,), file=sys.stderr)
@@ -445,20 +435,21 @@ def decode_span(s_span, doc):
 
 
 def open_tag(f, name, items, indent=0, encoding=None):
+    """Write the opening tag of element *name* with the given attributes.
+
+    *f* is a text stream; making sure it can represent the characters is the
+    caller's job (open output files with ``errors='xmlcharrefreplace'`` if
+    you need something other than UTF-8).  *encoding* is accepted and
+    ignored, for callers that still pass it.
+    """
     f.write(' ' * indent)
-    f.write('<%s' % (name,))
+    f.write(f'<{name}')
     for k, v in items:
         if v is None:
             continue
-        if isinstance(v, unicode):
-            if encoding is not None:
-                f.write(' %s="%s"' %
-                        (k, escape(v.encode(encoding), {'"': "&quot;"})))
-            else:
-                f.write(' %s=%s'%(
-                    k, quoteattr(v).encode('ascii', 'xmlcharrefreplace')))
-        else:
-            f.write(' %s=%s' % (k, quoteattr(v)))
+        if not isinstance(v, str):
+            v = str(v)
+        f.write(f' {k}={quoteattr(v)}')
 
 
 class ChildEdges:
@@ -480,7 +471,7 @@ class ChildEdges:
 
     def put_edges(self, obj, doc, edges):
         for n in obj.children:
-            attr_d = OrderedDict()
+            attr_d = {}
             attr_d['target'] = doc.get_obj_id(n)
             attr_d['label'] = n.edge_label
             edges.append((self.name, attr_d))
@@ -524,7 +515,9 @@ class ReferenceEdges(object):
             return []
 
     def set_edges(self, obj, vals, doc):
-        assert len(vals) == 1
+        if len(vals) != 1:
+            raise ValueError('a relation edge takes exactly one value, got %r'
+                             % (vals,))
         kind = vals[0][0]
         if len(vals[0]) > 1 and vals[0][1] is not None:
             targets = vals[0][1].split(' ')
@@ -604,7 +597,9 @@ class SplitRefEdges(object):
             return []
 
     def set_edges(self, obj, vals, doc):
-        assert len(vals) == 1
+        if len(vals) != 1:
+            raise ValueError('a relation edge takes exactly one value, got %r'
+                             % (vals,))
         kind = vals[0][0]
         targets = vals[0][1].split(' ')
         obj.anaphora_info = [kind, targets]
@@ -614,69 +609,49 @@ class SplitRefEdges(object):
 
 
 def munge_json(obj):
-    if isinstance(obj, list) or isinstance(obj, tuple):
-        return map(munge_json, obj)
-    elif isinstance(obj, int) or isinstance(obj, unicode):
+    """The JSON representation of a value of an attribute."""
+    if isinstance(obj, (list, tuple)):
+        return [munge_json(x) for x in obj]
+    if isinstance(obj, (int, float, str)):
         return obj
-    elif isinstance(obj, str):
-        return obj.decode('ISO-8859-15')
-    elif hasattr(obj, 'xml_id'):
+    if hasattr(obj, 'xml_id'):
         return {'_id': obj.xml_id}
-    elif obj is None:
+    if obj is None:
         return None
-    assert False, obj
-
-
-# TODO: \u0219 \u2022
-uc_dash = re.compile(u'[\u2010\u2012\u2013\u2014\u2015\u2212]', re.U)
-uc_squo = re.compile(u'[\u2018\u2019\u201a\u2032\u02b9\u2039\u203a]', re.U)
-uc_dquo = re.compile(u'[\u201c\u201d\u201e\u2033\u02ba]', re.U)
-uc_bullet = re.compile(u'[\u2022\u2020\u2021]', re.U)
-
-
-def normalize_string(s):
-    s = uc_dash.sub(u'-', s)
-    s = uc_squo.sub(u"'", s)
-    s = uc_dquo.sub(u'"', s)
-    s = uc_bullet.sub(u'*', s)
-    return s
+    raise TypeError(f'cannot serialize {obj!r} to JSON')
 
 
 def unmunge_json(obj, doc):
-    if isinstance(obj, list) or isinstance(obj, tuple):
+    """The inverse of :func:`munge_json`; resolves references via *doc*."""
+    if isinstance(obj, (list, tuple)):
         return [unmunge_json(x, doc) for x in obj]
-    elif isinstance(obj, int):
+    if obj is None or isinstance(obj, (int, float, str)):
         return obj
-    elif isinstance(obj, unicode):
-        return unidecode(normalize_string(obj), 'iso8859-1')
-    elif isinstance(obj, str):
-        return obj
-    elif obj is None:
-        return obj
-    elif '_id' in obj:
+    if '_id' in obj:
         return doc.object_by_id[obj['_id']]
-    assert False, obj
+    raise TypeError(f'cannot read {obj!r} from JSON')
 
 
 def unmunge_xml(obj, encoding):
-    if isinstance(obj, unicode):
-        if encoding is None:
-            return obj
-        elif encoding == 'UTF-8':
-            return obj.encode(encoding)
-        else:
-            return unidecode(normalize_string(obj), encoding)
-    elif isinstance(obj, bytes):
-        if encoding is None:
-            return unicode(obj)
+    """Map an XML attribute value to the form the library hands out.
+
+    With ``encoding=None`` everything stays a ``str``.  With an explicit
+    encoding (the convention ``load(..., encoding=...)`` has for 8-bit
+    corpus pipelines), non-UTF-8 values are transliterated into that
+    encoding and returned as ``bytes``.
+    """
+    if not isinstance(obj, str) or encoding is None:
         return obj
+    if encoding == 'UTF-8':
+        return obj.encode('utf-8')
+    return unidecode(normalize_string(obj), encoding).encode(encoding)
 
 
 def to_string(s):
-    if isinstance(s, unicode):
-        return unidecode(normalize_string(s), 'iso8859-1')
-    elif isinstance(s, bytes):
-        return s
+    """The word form as it is stored in the document (JSON input)."""
+    if isinstance(s, bytes):
+        s = s.decode('utf-8')
+    return s
 
 
 class TerminalSchema(object):
@@ -694,7 +669,7 @@ class TerminalSchema(object):
 
     def serialize_terminal(self, obj, doc, force_ids=True):
         # span=obj.span
-        attr_d = OrderedDict()
+        attr_d = {}
         if force_ids or hasattr(obj, 'xml_id'):
             oid = doc.get_obj_id(obj)
             attr_d['xml:id'] = oid
@@ -709,8 +684,8 @@ class TerminalSchema(object):
         for edge_schema in self.edges:
             edgelist = edge_schema.get_edges(obj, doc)
             for edgevals in edgelist:
-                attr_e = OrderedDict()
-                for (att, val) in izip(edge_schema.attributes, edgevals):
+                attr_e = {}
+                for (att, val) in zip(edge_schema.attributes, edgevals):
                     if val is not None:
                         attr_e[att.name] = att.map_attr(val, doc)
                 edges.append((edge_schema.name, attr_e))
@@ -764,11 +739,10 @@ class TerminalSchema(object):
                         att.unmap_attr(node.attrib[att.name], doc, encoding))
 
     def describe_schema(self, f, edges, encoding=None):
-        open_tag(f, 'tnode', [('name', self.name)], 1,
-                 encoding=encoding)
+        open_tag(f, 'tnode', [('name', self.name)], 1)
         f.write('>\n')
         for att in self.attributes:
-            att.describe_schema(f, encoding=encoding)
+            att.describe_schema(f)
         f.write(' </tnode>\n')
         for edge_schema in self.edges:
             if edge_schema.name not in edges:
@@ -785,7 +759,7 @@ class TerminalSchema(object):
                 elif tp == 'edge':
                     att = self.edge_by_name(part)
                 else:
-                    assert False, tp
+                    raise ValueError('unknown interface part type %r' % (tp,))
                 result.append((tp, att))
             except KeyError:
                 print("No %s" % (part,), file=sys.stderr)
@@ -811,12 +785,6 @@ class TerminalSchema(object):
     def add_edge(self, edge):
         self.edges.append(edge)
 
-class SortedBag(SortedDict):
-    def __missing__(self, key):
-        val = list()
-        self[key] = val
-        return val
-
 class Document:
 
     """
@@ -824,10 +792,6 @@ class Document:
     words, terminals and markables on different
     annotation layers.
     """
-    # TODO use a SortedDictionary to maintain markables efficiently
-    # either one per level or one globally
-    # http://www.grantjenks.com/docs/sortedcontainers/sorteddict.html
-
     def __init__(self, t_schema, schemas):
         """
         Creates a Document with the specified annotation layers
@@ -843,7 +807,8 @@ class Document:
         self.words = []
         self.w_objs = []
         self.word_attr = 'word'
-        self.markables_by_start = SortedBag()
+        self.markables_by_start = MarkableIndex()
+        self._temp_ids = itertools.count(1)
         self.node_objs = defaultdict(list)
         self.word_ids = PythonAlphabet()
         self.interface_classes = defaultdict(list)
@@ -885,12 +850,8 @@ class Document:
 
     def get_interfaces(self, name):
         """returns all the interfaces that the level called name fulfills"""
-        result = []
-        for k, v in self.interface_classes.items():
-            print(name, k, v, (name in v), file=sys.stderr)
-            if name in v:
-                result.append(k)
-        print(result, file=sys.stderr)
+        result = [k for k, v in self.interface_classes.items() if name in v]
+        logger.debug('interfaces of %s: %s', name, result)
         return result
 
     def common_interface(self, names):
@@ -920,9 +881,7 @@ class Document:
             return k
 
     def assign_temp_id(self, obj):
-        global TEMP_ID
-        TEMP_ID += 1
-        k = '__tmp_%d'%(TEMP_ID,)
+        k = '__tmp_%d' % (next(self._temp_ids),)
         obj.xml_id = k
         self.object_by_id[k] = obj
         self.temp_ids[k] = obj
@@ -944,15 +903,18 @@ class Document:
 
     def add_terminal(self, w_obj):
         val = self.word_ids[self.get_obj_id(w_obj)]
-        assert val == len(self.words), (val, w_obj.xml_id,
-                                        len(self.words), self.words[val - 2:val + 2], self.words[-2:])
+        if val != len(self.words):
+            raise ValueError(
+                'terminal %r was expected at position %d, not %d' % (
+                    w_obj.xml_id, len(self.words), val))
         self.words.append(getattr(w_obj, self.word_attr))
         self.w_objs.append(w_obj)
 
     def replace_terminal(self, posn, w_obj):
         w_obj.xml_id = self.word_ids.get_sym(posn)
-        assert self.words[posn] == getattr(
-            w_obj, self.word_attr), (self.words[posn], getattr(w_obj, self.word_attr))
+        if self.words[posn] != getattr(w_obj, self.word_attr):
+            raise ValueError('word form %r does not match the document at %d: %r' % (
+                getattr(w_obj, self.word_attr), posn, self.words[posn]))
         self.w_objs[posn] = w_obj
         self.object_by_id[w_obj.xml_id] = w_obj
 
@@ -973,7 +935,6 @@ class Document:
         objs_dict = {}
         result = []
         objs_by_level = {}
-        edges_len = 0
         temp_names = []
         for (ml, obj) in objs:
             if not hasattr(obj, 'xml_id'):
@@ -993,7 +954,7 @@ class Document:
             if k in objs_dict:
                 result.append(objs_dict[k])
                 del objs_dict[k]
-        result += objs_dict.values()
+        result += list(objs_dict.values())
         for obj in temp_names:
             self.clear_temp_id(obj)
         return result
@@ -1007,7 +968,7 @@ class Document:
             print(self.schema_by_class, file=sys.stderr)
             raise ValueError("No markable level for %s (type %s)" %
                              (obj, type(obj)))
-        self.markables_by_start[obj.span[0]].append((mlevel, obj))
+        self.markables_by_start.add(obj.span[0], (mlevel, obj))
 
     def make_span(self, span):
         wids = self.word_ids
@@ -1021,213 +982,173 @@ class Document:
         return ','.join(parts)
 
     def get_objects_by_class(self, cls, start=0, end=None):
-        if end is None:
-            end = len(self.words)
-        objs_by_start = self.markables_by_start
-        mbs_start = objs_by_start.bisect_left(start)
-        mbs_end = objs_by_start.bisect_left(end)
+        """All markables of class *cls* that start in words [start, end)."""
         result = []
-        for idx in xrange(mbs_start, mbs_end):
-            i = objs_by_start.iloc[idx]
-            for (mlevel, obj) in objs_by_start[i]:
+        for pos, bucket in self.markables_by_start.iter_buckets(start, end):
+            for mlevel, obj in bucket:
                 if isinstance(obj, cls):
                     result.append(obj)
         return result
 
     def get_objects_by_level(self, level, start=0, end=None):
-        if end is None:
-            end = len(self.words)
-        objs_by_start = self.markables_by_start
-        mbs_start = objs_by_start.bisect_left(start)
-        mbs_end = objs_by_start.bisect_left(end)
+        """All markables on the level called *level* starting in [start, end)."""
         result = []
-        result = []
-        for idx in xrange(mbs_start, mbs_end):
-            i = objs_by_start.iloc[idx]
-            for (mlevel, obj) in objs_by_start[i]:
+        for pos, bucket in self.markables_by_start.iter_buckets(start, end):
+            for mlevel, obj in bucket:
                 if level == mlevel.name:
                     result.append(obj)
         return result
 
     def clear_objects_by_level(self, levelname, start=0, end=None):
-        if end is None:
-            end = len(self.words)
-        objs_by_start = self.markables_by_start
-        mbs_start = objs_by_start.bisect_left(start)
-        mbs_end = objs_by_start.bisect_left(end)
-        for idx in xrange(mbs_start, mbs_end):
-            i = objs_by_start.iloc[idx]
+        """Drop the markables of one level, keeping the other levels."""
+        index = self.markables_by_start
+        for pos in index.keys_between(start, end):
             objs_new = []
-            for (mlevel, obj) in objs_by_start[i]:
+            for (mlevel, obj) in index[pos]:
                 if mlevel.name == levelname:
                     if hasattr(obj, 'xml_id'):
-                        del self.object_by_id[obj.xml_id]
+                        self.object_by_id.pop(obj.xml_id, None)
                 else:
                     objs_new.append((mlevel, obj))
-            objs_by_start[i] = objs_new
+            index[pos] = objs_new
 
-    def inline_events(self, start, end, levels=None):
+    def markables_starting_here(self, pos, levels=None):
+        """The markables starting at *pos*, outermost first.
+
+        Markables that end at the same position are ordered by the
+        up/down/local precedence declared in the schema (see
+        :meth:`reorder_updown`), so that nested and coextensive markables
+        open in the order the XML reader expects.
         """
-        process this part of the document, producing SAX-like events
-        
-        Note: this interface is expected to change without notice in the 1.0.x releases
-        
+        o_here = self.markables_by_start.get(pos)
+        if not o_here:
+            return []
+        if levels is not None:
+            o_here = [mo for mo in o_here if mo[0].name in levels]
+            if not o_here:
+                return []
+        o_here = sorted(o_here, key=lambda mo: -mo[1].span[-1])
+        result = []
+        j = 0
+        last = len(o_here) - 1
+        while j < last:
+            end_here = o_here[j][1].span[-1]
+            if end_here == o_here[j + 1][1].span[-1]:
+                # coextensive markables: sort them topologically
+                j1 = j + 1
+                while j1 <= last and end_here == o_here[j1][1].span[-1]:
+                    j1 += 1
+                result.extend(self.reorder_updown(o_here[j:j1]))
+                j = j1
+            else:
+                result.append(o_here[j])
+                j += 1
+        result.extend(o_here[j:])
+        return result
+
+    def inline_events(self, start=0, end=None, levels=None, force_ids=True):
+        """Process part of the document, producing SAX-like events.
+
+        Three kinds of event are produced:
+
+        * ``('start', name, attrs, edges)`` when a markable opens,
+        * ``('terminal', obj)`` for every word,
+        * ``('end', name)`` when a markable closes.
+
+        Everything that writes inline XML or CQP columns consumes this one
+        generator, so the ordering rules live in a single place.
+
         :param start: start from here
         :param end: go to this position
         :param levels: if present, only markables on these levels generate events
+        :param force_ids: write ``xml:id`` even for objects that have none
         """
-        objs_by_start = self.markables_by_start
         if end is None:
             end = len(self.words)
         stack = []
-        for i, n in izip(xrange(start, end), islice(self.w_objs, start, end)):
-            #print("InEv", i, stack)
+        for i, n in enumerate(islice(self.w_objs, start, end), start):
             # close all tags that must be closed here
             while stack and i >= stack[-1][1]:
-                yield ('end', stack[-1][0],)
+                yield ('end', stack[-1][0])
                 stack.pop()
-            assert (not stack or stack[-1][1] > i), (i, stack)
+            assert not stack or stack[-1][1] > i, (i, stack)
             # find all markables starting here
-            o_here = objs_by_start.get(i, ())
-            #print("InEv pre-filter", o_here)
-            if levels is not None:
-                o_here = [mlevel_obj for mlevel_obj in o_here if mlevel_obj[0].name in levels]
-                #print("InEv post-filter", o_here)
-            o_here.sort(key=lambda mlevel_obj: -mlevel_obj[1].span[-1])
-            j = 0
-            last_o = len(o_here) - 1
-            m_here = []
-            while j < last_o:
-                end_here = o_here[j][1].span[-1]
-                if end_here == o_here[j + 1][1].span[-1]:
-                    # perform sort by endpoint and topological
-                    # sort for coextensive up/down relationships
-                    j1 = j + 1
-                    while j1 <= last_o and end_here == o_here[j1][1].span[-1]:
-                        j1 += 1
-                    for mlevel, obj in self.reorder_updown(o_here[j:j1]):
-                        m_here.append(mlevel.serialize_object(obj, self))
-                    j = j1
-                else:
-                    mlevel, obj = o_here[j]
-                    m_here.append(mlevel.serialize_object(obj, self))
-                    j += 1
-            while j < len(o_here):
-                (mlevel, obj) = o_here[j]
-                m_here.append(mlevel.serialize_object(obj, self))
-                j += 1
-            for m in m_here:
-                need_span = False
-                endpoint = m[0][-1]
-                if len(m[0]) > 2:
+            for mlevel, obj in self.markables_starting_here(i, levels):
+                span, name, attrs, edges = mlevel.serialize_object(
+                    obj, self, force_ids=force_ids)
+                endpoint = span[-1]
+                if len(span) > 2:
                     need_span = True
-                    if stack and m[0][-1] > stack[-1][1]:
+                    if stack and span[-1] > stack[-1][1]:
                         endpoint = stack[-1][1]
-                elif stack and m[0][-1] > stack[-1][1]:
+                elif stack and span[-1] > stack[-1][1]:
                     need_span = True
                     endpoint = stack[-1][1]
+                else:
+                    need_span = False
                 if need_span:
-                    m[2]['span'] = self.make_span(m[0])
-                yield ('start', m[1], m[2].items(), m[3])
-                stack.append((m[1], endpoint))
+                    # the markable is cut short by an enclosing one: spell
+                    # out the full span so the reader can restore it
+                    attrs['span'] = self.make_span(span)
+                yield ('start', name, attrs.items(), edges)
+                stack.append((name, endpoint))
             yield ('terminal', n)
         # finally, close everything else
         while stack:
-            x = stack.pop()
-            yield ('end', x[0])
+            yield ('end', stack.pop()[0])
 
     def write_inline_xml(self, f, start=0, end=None,
                          encoding=None, force_ids=True):
-        """inline XML serialization for part or whole of the document"""
-        objs_by_start = self.markables_by_start
-        if end is None:
-            end = len(self.words)
+        """Inline XML serialization for part or whole of the document.
+
+        *f* is a text stream; *encoding* is accepted and ignored.
+        """
         stack = []
-        for i, n in izip(xrange(start, end), islice(self.w_objs, start, end)):
-            # close all tags that must be closed here
-            while stack and i == stack[-1][1]:
-                f.write(' ' * (len(stack) - 1))
-                f.write('</%s>\n' % (stack[-1][0],))
+        for ev in self.inline_events(start, end, force_ids=force_ids):
+            if ev[0] == 'end':
                 stack.pop()
-            assert (not stack or stack[-1][1] > i), (i, stack)
-            # find all markables starting here
-            o_here = objs_by_start.get(i, ())
-            if o_here:
-                o_here.sort(key=lambda mlevel_obj: -mlevel_obj[1].span[-1])
-                j = 0
-                last_o = len(o_here) - 1
-                m_here = []
-                while j < last_o:
-                    end_here = o_here[j][1].span[-1]
-                    if end_here == o_here[j + 1][1].span[-1]:
-                        # perform sort by endpoint and topological
-                        # sort for coextensive up/down relationships
-                        j1 = j + 1
-                        while j1 <= last_o and end_here == o_here[j1][1].span[-1]:
-                            j1 += 1
-                        for mlevel, obj in self.reorder_updown(o_here[j:j1]):
-                            m_here.append(mlevel.serialize_object(obj, self, force_ids=force_ids))
-                        j = j1
-                    else:
-                        mlevel, obj = o_here[j]
-                        m_here.append(mlevel.serialize_object(obj, self, force_ids=force_ids))
-                        j += 1
-                while j < len(o_here):
-                    (mlevel, obj) = o_here[j]
-                    m_here.append(mlevel.serialize_object(obj, self, force_ids=force_ids))
-                    j += 1
-                for m in m_here:
-                    need_span = False
-                    endpoint = m[0][-1]
-                    if len(m[0]) > 2:
-                        need_span = True
-                        if stack and m[0][-1] > stack[-1][1]:
-                            endpoint = stack[-1][1]
-                    elif stack and m[0][-1] > stack[-1][1]:
-                        need_span = True
-                        endpoint = stack[-1][1]
-                    if need_span:
-                        m[2]['span'] = self.make_span(m[0])
-                    open_tag(f, m[1], m[2].items(), len(stack),
-                             encoding=encoding)
-                    f.write('>\n')
-                    for e in m[3]:
-                        open_tag(f, e[0], e[1].items(), len(stack) + 1,
-                                 encoding=encoding)
-                        f.write('/>\n')
-                    stack.append((m[1], endpoint))
-            t_desc = self.t_schema.serialize_terminal(n, self)
-            open_tag(f, t_desc[0], t_desc[1].items(), len(stack),
-                     encoding=encoding)
-            if t_desc[2]:
+                f.write(' ' * len(stack))
+                f.write(f'</{ev[1]}>\n')
+            elif ev[0] == 'start':
+                _, name, attrs, edges = ev
+                open_tag(f, name, attrs, len(stack))
                 f.write('>\n')
-                for e in t_desc[2]:
-                    open_tag(f, e[0], e[1].items(), len(stack) + 1,
-                             encoding=encoding)
+                for edge_name, edge_attrs in edges:
+                    open_tag(f, edge_name, edge_attrs.items(), len(stack) + 1)
                     f.write('/>\n')
-                f.write(' ' * (len(stack)))
-                f.write('</%s>\n' % (t_desc[0],))
+                stack.append(name)
             else:
-                f.write('/>\n')
-        # finally, close everything else
-        while stack:
-            x = stack.pop()
-            f.write(' ' * (len(stack) - 1))
-            f.write('</%s>\n' % (x[0],))
+                t_desc = self.t_schema.serialize_terminal(
+                    ev[1], self, force_ids=force_ids)
+                open_tag(f, t_desc[0], t_desc[1].items(), len(stack))
+                if t_desc[2]:
+                    f.write('>\n')
+                    for edge_name, edge_attrs in t_desc[2]:
+                        open_tag(f, edge_name, edge_attrs.items(),
+                                 len(stack) + 1)
+                        f.write('/>\n')
+                    f.write(' ' * len(stack))
+                    f.write(f'</{t_desc[0]}>\n')
+                else:
+                    f.write('/>\n')
 
     def save(self, fname, force_ids=True):
-        encoding = 'UTF-8'
+        """Write the whole document as an EXML file.
+
+        A name ending in ``.gz`` is written gzip-compressed; the file is
+        always UTF-8.
+        """
+        fname = os.fspath(fname)
         if fname.endswith('.gz'):
-            f_out = gzip.open(fname, 'wb')
+            f_out = gzip.open(fname, 'wt', encoding='utf-8', newline='\n')
         else:
-            f_out = open(fname, 'wb')
+            f_out = open(fname, 'w', encoding='utf-8', newline='\n')
         with f_out:
-            print('<?xml version="1.0" encoding="%s"?>' %
-                  (encoding,), file=f_out)
+            print('<?xml version="1.0" encoding="UTF-8"?>', file=f_out)
             print('<exml-doc>', file=f_out)
-            self.describe_schema(f_out, encoding=encoding)
+            self.describe_schema(f_out)
             print('<body serialization="inline">', file=f_out)
-            self.write_inline_xml(f_out, encoding=encoding, force_ids=force_ids)
+            self.write_inline_xml(f_out, force_ids=force_ids)
             print('</body>', file=f_out)
             print('</exml-doc>', file=f_out)
 
@@ -1236,19 +1157,15 @@ class Document:
         turns part or whole of the document
         into a JSON fragment
         """
-        objs_by_start = self.markables_by_start
         result_by_level = {'_start': start}
         if end is None:
             end = len(self.words)
-        terminals = []
-        for i in xrange(start, end):
-            w_obj = self.w_objs[i]
-            terminals.append(self.t_schema.make_json(w_obj, self))
+        terminals = [self.t_schema.make_json(w_obj, self)
+                     for w_obj in islice(self.w_objs, start, end)]
         result_by_level['word'] = terminals
-        for i, n in izip(xrange(start, end), islice(self.w_objs, start, end)):
+        for i, n in enumerate(islice(self.w_objs, start, end), start):
             # find all markables starting here
-            o_here = objs_by_start.get(i, ())
-            for mlevel, obj in o_here:
+            for mlevel, obj in self.markables_by_start.get(i, ()):
                 m_levelname = mlevel.name
                 m_objs = result_by_level.get(m_levelname)
                 if m_objs is None:
@@ -1272,14 +1189,28 @@ class Document:
             self.words += [
                 w_obj.word for w_obj in self.w_objs[len(self.words):]]
         else:
-            assert end <= len(self.words)
-            assert self.words[start:end] == [n['form'] for n in terminals]
+            if end > len(self.words):
+                raise ValueError(
+                    'JSON chunk at %d does not fit the document' % (start,))
+            if self.words[start:end] != [to_string(n['form']) for n in terminals]:
+                raise ValueError(
+                    'word forms at %d do not match the document' % (start,))
             self.w_objs[start:end] = [
                 self.t_schema.create_from_json(n, self) for n in terminals]
-        for i, n in izip(xrange(start, end), islice(self.w_objs, start, end)):
+        for i, n in enumerate(islice(self.w_objs, start, end), start):
             n.span = [i, i + 1]
             word_id = self.get_obj_id(n)
             assert self.word_ids[word_id] == i
+        for level_name in json_obj:
+            if level_name.startswith('_') or level_name == 'word':
+                continue
+            try:
+                self.schema_by_name(level_name)
+            except KeyError:
+                _warn_once('Undeclared markable level: %s' % (level_name,))
+                cls = type('auto_markable_%s' % (level_name,),
+                           (GenericMarkable,), {})
+                self.add_schemas([MarkableSchema(level_name, cls)])
         markables_by_level = {}
         for schema in self.schemas:
             if schema.name not in json_obj:
@@ -1290,42 +1221,45 @@ class Document:
             for m in markables:
                 self.object_by_id[self.get_obj_id(m)] = m
                 self.register_object(m)
-        for i, n, obj in izip(xrange(start, end), islice(self.w_objs, start, end), terminals):
-            self.t_schema.fill_from_json(n, obj, self)
+        for w_obj, attrs in zip(islice(self.w_objs, start, end), terminals,
+                                strict=True):
+            self.t_schema.fill_from_json(w_obj, attrs, self)
         for schema in self.schemas:
             if schema.name not in json_obj:
                 continue
-            objs = json_obj[schema.name]
-            for obj, n in izip(json_obj[schema.name], markables_by_level[schema.name]):
-                schema.fill_from_json(n, obj, self)
+            for attrs, obj in zip(json_obj[schema.name],
+                                  markables_by_level[schema.name], strict=True):
+                schema.fill_from_json(obj, attrs, self)
 
     def clear_markables(self, start=0, end=None):
+        """Drop markables starting in [start, end) and forget the terminals.
+
+        This is what keeps the streaming reader/writer loop at constant
+        memory: once a text has been written out, its markables are gone
+        from the index and its terminals from ``w_objs``.
+        """
         if end is None:
             if start == 0:
                 self.markables_by_start.clear()
-                self.w_objs = [None]*len(self.w_objs)
+                self.w_objs = [None] * len(self.w_objs)
                 return
             end = len(self.words)
-        mbs = self.markables_by_start
-        mbs_start = mbs.bisect_left(start)
-        mbs_end = mbs.bisect_left(end)
-        del mbs.iloc[mbs_start:mbs_end]
-        for i in xrange(start, end):
+        self.markables_by_start.delete_range(start, end)
+        for i in range(start, end):
             self.w_objs[i] = None
 
     def describe_schema(self, f, encoding=None):
         edge_descrs = {}
         f.write("<schema>\n")
-        self.t_schema.describe_schema(f, edge_descrs, encoding=encoding)
+        self.t_schema.describe_schema(f, edge_descrs)
         for schema in self.schemas:
-            schema.describe_schema(f, edge_descrs, encoding=encoding)
+            schema.describe_schema(f, edge_descrs)
         for (name, (schema, parents)) in edge_descrs.items():
             open_tag(f, "edge",
-                     [('name', name), ('parent', '|'.join(parents))],
-                     encoding=encoding)
+                     [('name', name), ('parent', '|'.join(parents))])
             f.write('>\n')
             for att in schema.attributes:
-                att.describe_schema(f, encoding=encoding)
+                att.describe_schema(f)
             f.write('</edge>\n')
         f.write("</schema>\n")
 
@@ -1477,7 +1411,7 @@ def add_tree_to_doc(t, ctx, start=None):
     elif hasattr(t, 'xml_id'):
         prefix = t.xml_id
     else:
-        assert False, t
+        raise ValueError('tree %r has neither sent_no nor xml_id' % (t,))
     for i, n in enumerate(t.terminals):
         n.xml_id = '%s_%d' % (prefix, i + 1)
     for n in t.roots:
@@ -1487,7 +1421,9 @@ def add_tree_to_doc(t, ctx, start=None):
         suffixes = ['', 'a', 'b', 'c', 'd']
         for kind, local_span in t.all_nes:
             ne = NamedEntity(kind)
-            assert local_span, ('Empty NE span in sentence %s' % (t.sent_no,))
+            if not local_span:
+                raise ValueError('empty NE span in sentence %s' % (
+                    getattr(t, 'sent_no', t),))
             ne.span = [k + sent_start for k in local_span]
             ne_start = ne.span[0]
             suff = suffixes[last_num[ne_start]]
@@ -1531,19 +1467,27 @@ def postprocess_doc(doc, start=0, end=None):
         roots.sort(key=lambda n: n.span[0])
         t.roots = roots
         for n in all_nonterm:
-            assert n.children, (n.span, n.cat, n.xml_id, t.span, t.xml_id)
+            if not n.children:
+                raise ValueError(
+                    'node %s (%s) in sentence %s has no children' % (
+                        getattr(n, 'xml_id', n), n.cat,
+                        getattr(t, 'xml_id', t)))
             n.children.sort(key=lambda n1: n1.span[0])
 
 
 def read_json_doc(f_in, make_schema=None):
-    """
-    reads a JSON file with a single document
-    according to the syntax_doc(TüBa-D/Z) schema
+    """Reads a JSON file with a single document (TüBa-D/Z schema).
+
+    *f_in* may be a file name or an open text file object.
     """
     if make_schema is None:
         make_schema = make_syntax_doc
     doc = make_schema()
-    json_obj = json.load(f_in)
+    if hasattr(f_in, 'read'):
+        json_obj = json.load(f_in)
+    else:
+        with open(f_in, encoding='utf-8') as f:
+            json_obj = json.load(f)
     doc.json_insert(json_obj)
     postprocess_doc(doc)
     return doc
@@ -1569,222 +1513,242 @@ def normalize_encoding(encoding):
             return encoding.lower()
 
 class XMLCorpusReader(object):
-    """
-    Code to read an EXML corpus in XML form.
-    This is currently considered experimental.
+    """Reads an EXML corpus in XML form, one text at a time.
+
+    :meth:`addNext` reads up to the end of the next text; the markables of
+    that text stay in the document until they are dropped with
+    :meth:`Document.clear_markables`.  :meth:`inline_events` does both and
+    yields the events of the corpus as it streams, which is what the
+    writers use to keep memory constant on large corpora.
     """
 
-    def __init__(self, doc, fname, encoding='UTF-8'):
+    def __init__(self, doc, fname, encoding=None):
         """
-        
-        :param doc: a exmldoc.Document
-        :type doc: Document
-        :param fname: a filename
-        :param encoding: the encoding for the corpus
+        :param doc: an :class:`exmldoc.Document` to read into
+        :param fname: a file name, or an open binary file object
+        :param encoding: the encoding in which word forms are handed out;
+            the default ``None`` keeps them as ``str``
         """
         self.doc = doc
         self.fname = fname
-        if fname.endswith('.gz'):
-            f_in = gzip.open(fname, 'rb')
+        if hasattr(fname, 'read'):
+            f_in = fname
+            self._opened = None
+        elif os.fspath(fname).endswith('.gz'):
+            f_in = self._opened = gzip.open(fname, 'rb')
         else:
-            f_in = open(fname, 'rb')
+            f_in = self._opened = open(fname, 'rb')
         if have_lxml:
             # try to recover from XML problems
-            self.parse = etree.iterparse(f_in, events=('start', 'end',), recover=True)
+            self.parse = etree.iterparse(f_in, events=('start', 'end'),
+                                         recover=True)
         else:
-            self.parse = etree.iterparse(f_in, events=('start', 'end',))
+            self.parse = etree.iterparse(f_in, events=('start', 'end'))
         self.state = 'BEFORE_HEAD'
         self.encoding = normalize_encoding(encoding)
         self.markable_stack = []
         self.old_posn = 0
         self.at_end = False
 
+    def _next_event(self):
+        try:
+            return next(self.parse)
+        except StopIteration:
+            return None
+
+    def close(self):
+        """Close the input file, if this reader opened it itself."""
+        opened = getattr(self, '_opened', None)
+        if opened is not None and not opened.closed:
+            opened.close()
+        self._opened = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc_info):
+        self.close()
+
+    def __del__(self):
+        # the caller may drop the reader in the middle of a document
+        self.close()
+
     def read_header(self):
-        # read until end of header
+        """Read up to the end of the schema header."""
         if self.state != 'BEFORE_HEAD':
-            assert False
+            raise ValueError('header was already read (state=%s)' % (self.state,))
         while True:
-            evt, elem = next(self.parse)
+            ev = self._next_event()
+            if ev is None:
+                raise ValueError('EXML document has no <schema> element')
+            evt, elem = ev
             if evt == 'end' and elem.tag == 'schema':
                 process_schema(self.doc, elem)
                 self.state = 'BEFORE_BODY'
                 return
 
     def addNext(self):
-        # read until end-of-text or end-of-body and return last_stop
-        if self.state in ['BEFORE_HEAD']:
+        """Read up to the end of the next text.
+
+        Returns the number of words read so far, or ``None`` when the
+        document is exhausted.
+        """
+        if self.state == 'BEFORE_HEAD':
             self.read_header()
+        if self.state == 'AT_END':
+            return None
         doc = self.doc
         markable_stack = self.markable_stack
         encoding = self.encoding
         last_stop = len(doc.words)
         cur_pos = last_stop
-        temp_ids = []
         while self.state == 'BEFORE_BODY':
-            evt, elem = next(self.parse)
+            ev = self._next_event()
+            if ev is None:
+                self.state = 'AT_END'
+                self.at_end = True
+                self.close()
+                return None
+            evt, elem = ev
             if evt == 'start' and elem.tag == 'body':
                 self.state = 'IN_BODY'
-        if self.state == 'AT_END':
-            self.at_end = True
-            raise StopIteration()
         while True:
-            try:
-                evt, elem = next(self.parse)
-            except StopIteration:
+            ev = self._next_event()
+            if ev is None:
                 self.state = 'AT_END'
-                return len(doc.words)
-            if evt == 'end' and elem.tag == 'body':
-                # wrap up any loose ends
-                for chld in elem.getchildren():
-                    fill_attributes(chld, doc, encoding)
-                if last_stop != self.old_posn:
-                    self.old_posn = last_stop
-                    return last_stop
-            elif evt == 'start':
-                # create markable
-                # if a markable or word does not have an XML-id,
-                # assign one by default
+                self.at_end = True
+                self.close()
+                return None
+            evt, elem = ev
+            if evt == 'start':
+                # a markable or word without an XML id gets one assigned
                 if elem.tag == 'word':
-                    schema = doc.t_schema
-                    obj = schema.create_from_xml(elem, doc, encoding)
+                    obj = doc.t_schema.create_from_xml(elem, doc, encoding)
                     obj.span = [cur_pos, None]
-                    #print >>sys.stderr, "found word: %s"%(obj.word,)
                     doc.add_terminal(obj)
                     doc.object_by_id[obj.xml_id] = obj
-                    in_word = True
                 else:
-                    # set start point
                     try:
                         schema = doc.schema_by_name(elem.tag)
                     except KeyError:
-                        # assume it's an edge; we'll deal with it later
-                        if in_word:
-                            (schema, obj) = (doc.t_schema, doc.words[-1])
-                        elif markable_stack:
-                            (schema, obj) = markable_stack[-1]
-                        else:
-                            schema = obj = None
-                        try:
-                            edge_schema = schema.edge_by_name(elem.tag)
-                        except KeyError:
-                            edge_schema = None
-                        if edge_schema is not None:
-                            print("edge: %s" % (elem.tag), file=sys.stderr)
-                        else:
-                            print("No schema:", elem.tag, [
-                                  s.name for s in doc.schemas])
+                        # not a markable level: edges are filled in by
+                        # fill_attributes() when the element ends
+                        pass
                     else:
                         obj = schema.create_from_xml(elem, doc, encoding)
                         obj.span = [cur_pos, None]
                         markable_stack.append((schema, obj))
             elif evt == 'end':
-                # print elem.tag, markable_stack
                 if elem.tag == 'word':
-                    in_word = False
                     cur_pos += 1
                 elif elem.tag == 'body':
-                    for chld in elem.getchildren():
+                    # wrap up any loose ends, then hand out what is left
+                    for chld in elem:
                         fill_attributes(chld, doc, encoding)
                     elem.clear()
-                    # TODO wrap up stuff
-                    self.old_posn = doc.size()
-                    return doc.size()
+                    if doc.size() != self.old_posn:
+                        self.old_posn = doc.size()
+                        return doc.size()
                 elif markable_stack and elem.tag == markable_stack[-1][0].name:
-                    # set end point of markable
                     (schema, obj) = markable_stack.pop()
                     obj.span[1] = cur_pos
                     doc.register_object(obj, schema)
-                if elem.tag in ['text', 'doc']:
+                if elem.tag in ('text', 'doc'):
+                    # a text markable (or the document itself) is complete:
+                    # fill its attributes, free the element, hand out the text
                     fill_attributes(elem, doc, encoding)
                     elem.clear()
-                    self.old_posn = last_stop
-                    return last_stop
+                    self.old_posn = doc.size()
+                    return doc.size()
 
     def inline_events(self, levels=None, clean=True):
-        """
-        yields a sequence of events for a corpus, reading in the corpus
-        up to each text boundary and resolving references.
-        
-        Note: this interface is expected to change without notice in the 1.0.x releases
-        
-        :return: a sequence of events 
+        """Yield the events of the whole corpus, one text at a time.
+
+        With *clean*, the markables and terminals of a text are dropped as
+        soon as its events have been handed out, so a corpus of any size can
+        be streamed in constant memory.
+
+        Note: this interface is expected to change without notice in the
+        2.0.x releases
         """
         last_stop = len(self.doc.words)
         while True:
-            try:
-                new_stop = self.addNext()
-                #print("InEv from:", last_stop, "to:", new_stop)
-                for ev in self.doc.inline_events(last_stop, new_stop, levels):
-                    yield ev
-                if clean:
-                    self.doc.clear_markables(last_stop, new_stop)
-                last_stop = new_stop
-            except StopIteration:
-                #print("InEvStop from:", last_stop, "to:", new_stop)
-                for ev in self.doc.inline_events(last_stop, len(self.doc.words), levels):
-                    yield ev
+            new_stop = self.addNext()
+            if new_stop is None:
+                yield from self.doc.inline_events(
+                    last_stop, len(self.doc.words), levels)
                 break
+            yield from self.doc.inline_events(last_stop, new_stop, levels)
+            if clean:
+                self.doc.clear_markables(last_stop, new_stop)
+            last_stop = new_stop
 
 class JSONCorpusReader:
+    """Reads a corpus written by :func:`write_corpus_json`, one text per line."""
 
     def __init__(self, doc, fname):
         """
-        initializes the corpus reader
-
-        :param doc: a Document that we will read into
-        :type doc Document:
-        :param fname: the file name of the document to be read
+        :param doc: an :class:`exmldoc.Document` to read into
+        :param fname: a file name, or an open text file object
         """
         self.doc = doc
         self.fname = fname
-        self.f = open(fname, 'rb')
+        if hasattr(fname, 'read'):
+            self.f = fname
+            self._opened = None
+        else:
+            self.f = self._opened = open(fname, encoding='utf-8')
+
+    def close(self):
+        """Close the input file, if this reader opened it itself."""
+        opened = getattr(self, '_opened', None)
+        if opened is not None and not opened.closed:
+            opened.close()
+        self._opened = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc_info):
+        self.close()
+
+    def __del__(self):
+        self.close()
 
     def addNext(self):
-        # TODO: basic consistency check to ensure
-        # that JSON offsets are right
-        l = self.f.readline()
-        if l == '':
-            raise StopIteration
+        """Read one JSON chunk; returns the number of words read so far."""
+        line = self.f.readline()
+        if not line:
+            self.close()
+            return None
         last_stop = len(self.doc.words)
-        obj = json.loads(l)
-        self.doc.json_insert(obj)
+        self.doc.json_insert(json.loads(line))
         return last_stop
 
 
 def read_trees_exml(fname):
-    """
-    reads in an EXML file and returns a sequence of trees,
-    similar to read_trees() does for treebank files
-    """
-    # TODO add a parameter for reading in JSON-format EXML files?
+    """Reads an EXML file and yields its trees, streaming text by text."""
     doc = make_syntax_doc(want_deps=True)
     reader = XMLCorpusReader(doc, fname)
     last_stop = len(doc.words)
     while True:
-        try:
-            new_stop = reader.addNext()
-            print("last_stop=%d new_stop=%d" % (
-                last_stop, new_stop), file=sys.stderr)
-            if new_stop != last_stop:
-                trees = doc.get_objects_by_class(
-                    tree.Tree, last_stop, new_stop)
-                print("%d sentences in %d tokens" % (
-                    len(trees), new_stop - last_stop), file=sys.stderr)
-                for t in trees:
-                    # TODO fill terminals
-                    t.terminals = doc.w_objs[t.span[0]:t.span[-1]]
-                    for i, n in enumerate(t.terminals):
-                        n.start = i
-                        n.end = i + 1
-                    # TODO fill roots
-                    # TODO set start/end of NT nodes
-                    yield t
-                last_stop = new_stop
-        except StopIteration:
-            trees = doc.get_objects_by_class(
-                tree.Tree, last_stop, len(doc.words))
-            assert len(trees) == 0
+        new_stop = reader.addNext()
+        if new_stop is None:
             break
+        logger.debug('last_stop=%d new_stop=%d', last_stop, new_stop)
+        if new_stop == last_stop:
+            continue
+        trees = doc.get_objects_by_class(tree.Tree, last_stop, new_stop)
+        logger.debug('%d sentences in %d tokens',
+                     len(trees), new_stop - last_stop)
+        for t in trees:
+            t.terminals = doc.w_objs[t.span[0]:t.span[-1]]
+            for i, n in enumerate(t.terminals):
+                n.start = i
+                n.end = i + 1
+            yield t
+        last_stop = new_stop
+
 
 def create_doc(extra_word_attrs=None, extra_levels=None, **extra):
     doc = make_syntax_doc(want_deps=True)
@@ -1803,139 +1767,128 @@ def create_doc(extra_word_attrs=None, extra_levels=None, **extra):
     return doc
 
 def load(fname, extra_word_attrs=None, extra_levels=None, encoding=None, **extra):
-    """
-    reads an EXML document as produced by ExmlPipe
+    """Read an EXML document as produced by ExmlPipe.
 
-    :param fname: the filename of the EXML document 
-    :return: an exmldoc.Document
+    :param fname: the file name of the EXML document, or an open binary
+        file object
+    :param encoding: ``None`` for ``str`` word forms, or an encoding name
+        for ``bytes`` word forms (transliterated where the encoding cannot
+        represent a character)
+    :return: an :class:`exmldoc.Document`
     """
     doc = create_doc(extra_word_attrs, extra_levels, **extra)
     reader = XMLCorpusReader(doc, fname, encoding)
-    last_stop = len(doc.words)
-    while True:
-        try:
-            reader.addNext()
-        except StopIteration:
-            postprocess_doc(doc)
-            return doc
+    while reader.addNext() is not None:
+        pass
+    postprocess_doc(doc)
+    return doc
 
 
-def write_corpus_xml(doc, reader, f_out, encoding="ISO-8859-15"):
+def _stream_encoding(f_out, encoding=None):
+    """The encoding to name in the XML declaration for *f_out*."""
+    if encoding:
+        return encoding
+    return (getattr(f_out, 'encoding', None) or 'utf-8').upper()
+
+
+def write_corpus_xml(doc, reader, f_out, encoding=None):
+    """Write a corpus as an ExportXMLv2 xml file.
+
+    *f_out* is a text stream (open it with the encoding you want, and with
+    ``errors='xmlcharrefreplace'`` if that encoding is not UTF-8); the XML
+    declaration follows the stream's encoding.  *encoding* is accepted and
+    ignored, for callers that still pass it.
     """
-    writes a corpus as an ExportXMLv2 xml file
-    """
-    print('<?xml version="1.0" encoding="%s"?>' % (encoding,), file=f_out)
+    print('<?xml version="1.0" encoding="%s"?>' % (_stream_encoding(f_out, encoding),),
+          file=f_out)
     print('<exml-doc>', file=f_out)
+    if getattr(reader, 'state', None) == 'BEFORE_HEAD':
+        reader.read_header()  # so describe_schema() knows about the levels
     doc.describe_schema(f_out)
-    # do the actual conversion
     print('<body serialization="inline">', file=f_out)
     last_stop = len(doc.words)
     while True:
-        try:
-            new_stop = reader.addNext()
-            if (new_stop != last_stop):
-                doc.write_inline_xml(f_out, last_stop, new_stop)
-                doc.clear_markables(last_stop, new_stop)
-                last_stop = new_stop
-        except StopIteration:
+        new_stop = reader.addNext()
+        if new_stop is None:
             break
+        if new_stop != last_stop:
+            doc.write_inline_xml(f_out, last_stop, new_stop)
+            doc.clear_markables(last_stop, new_stop)
+            last_stop = new_stop
     doc.write_inline_xml(f_out, last_stop)
     print('</body>', file=f_out)
     print('</exml-doc>', file=f_out)
 
 
 def write_corpus_json(doc, reader, f_out):
-    """
-    writes a corpus as one JSON expression per document
+    """Write a corpus as one JSON expression per text.
+
+    *f_out* is a text stream; read the result back with
+    :class:`JSONCorpusReader` or :func:`read_json_doc`.
     """
     last_stop = len(doc.words)
     while True:
-        try:
-            new_stop = reader.addNext()
-            if (new_stop != last_stop):
-                print(json.dumps(doc.json_chunk(last_stop, new_stop)), file=f_out)
-                doc.clear_markables(last_stop, new_stop)
-                last_stop = new_stop
-        except StopIteration:
+        new_stop = reader.addNext()
+        if new_stop is None:
             break
-    print(json.dumps(doc.json_chunk(last_stop)), file=f_out)
+        if new_stop != last_stop:
+            print(json.dumps(doc.json_chunk(last_stop, new_stop)), file=f_out)
+            doc.clear_markables(last_stop, new_stop)
+            last_stop = new_stop
+    if len(doc.words) != last_stop:
+        print(json.dumps(doc.json_chunk(last_stop)), file=f_out)
 
 
 def process_node_schema(doc, schema, elem):
-    """
-    processes the part regarding one markable in the EXML document
-    schema
-    """
-    for chld in elem.getchildren():
-        if chld.tag == 'text-attr':
-            tag_name = chld.attrib['name']
+    """Process the schema description of one markable level or edge."""
+    for chld in elem:
+        tag_name = chld.attrib.get('name')
+        if chld.tag == 'enum-attr':
             try:
                 att = schema.attribute_by_name(tag_name)
             except KeyError:
-                key = 'text/%s/%s'%(schema.name, tag_name)
-                if key not in warn_undeclared:
-                    print("Undeclared text attribute: %s.%s" % (
-                        schema.name, tag_name,), file=sys.stderr)
-                    warn_undeclared.add(key)
-                att = TextAttribute(tag_name, '_auto_%s' % (tag_name,))
-                schema.add_attribute(att)
-        elif chld.tag == 'enum-attr':
-            tag_name = chld.attrib['name']
-            try:
-                att = schema.attribute_by_name(tag_name)
-            except KeyError:
-                key = 'enum/%s/%s'%(schema.name, tag_name)
-                if key not in warn_undeclared:
-                    print("Undeclared enum attribute: %s.%s" % (
-                        schema.name, tag_name,), file=sys.stderr)
-                    warn_undeclared.add(key)
-                att = EnumAttribute(tag_name,
-                                    prop_name='_auto_%s' % (tag_name,))
+                _warn_once('Undeclared enum attribute: %s.%s' % (schema.name, tag_name))
+                att = EnumAttribute(tag_name, prop_name='_auto_%s' % (tag_name,))
                 schema.add_attribute(att)
             for elm_val in chld.findall('val'):
-                # TODO check what happens with double attributes
                 att.add_item(elm_val.attrib['name'],
                              elm_val.attrib.get('description', None))
         elif chld.tag == 'node-ref':
-            tag_name = chld.attrib['name']
             try:
-                att = schema.attribute_by_name(tag_name)
+                schema.attribute_by_name(tag_name)
             except KeyError:
-                key = 'ref/%s/%s'%(schema.name, tag_name)
-                if key not in warn_undeclared:
-                    print("Undeclared node reference: %s.%s" % (
-                        schema.name, tag_name,), file=sys.stderr)
-                    warn_undeclared.add(key)
-                att = RefAttribute(tag_name,
-                                   prop_name='_auto_%s' % (tag_name,))
-                schema.add_attribute(att)
+                _warn_once('Undeclared node reference: %s.%s' % (schema.name, tag_name))
+                schema.add_attribute(
+                    RefAttribute(tag_name, prop_name='_auto_%s' % (tag_name,)))
+        elif chld.tag == 'text-attr':
+            try:
+                schema.attribute_by_name(tag_name)
+            except KeyError:
+                _warn_once('Undeclared text attribute: %s.%s' % (schema.name, tag_name))
+                schema.add_attribute(
+                    TextAttribute(tag_name, '_auto_%s' % (tag_name,)))
         else:
-            key = 'node/%s'%(chld.tag,)
-            if key not in warn_undeclared:
-                print('Unkown tag in node schema: %s' %
-                      (chld.tag,), file=sys.stderr)
-                warn_undeclared.add(key)
+            _warn_once('Unkown tag in node schema: %s' % (chld.tag,))
 
 
 def process_schema(doc, elem):
-    """given an EXML document doc and a XML element elem
-    with the attributes, add stuff to the schema
+    """Given an EXML document doc and an XML element elem holding the
+    schema, add the levels, attributes and edges it describes to the
+    document's schemata.
     """
-    for chld in elem.getchildren():
+    for chld in elem:
         if chld.tag == 'tnode':
             node_name = chld.attrib['name']
-            assert node_name == 'word'
+            if node_name != 'word':
+                raise ValueError('only "word" can be a terminal level, '
+                                 'not %r' % (node_name,))
             process_node_schema(doc, doc.t_schema, chld)
         elif chld.tag == 'node':
             node_name = chld.attrib['name']
             try:
                 schema = doc.schema_by_name(node_name)
             except KeyError:
-                key = 'node/%s'%(node_name,)
-                if key not in warn_undeclared:
-                    print("Undeclared markable level: %s" %
-                          (node_name,), file=sys.stderr)
-                    warn_undeclared.add(key)
+                _warn_once('Undeclared markable level: %s' % (node_name,))
                 # TODO add locality information
                 cls = type('auto_markable_%s' % (node_name,),
                            (GenericMarkable,), {})
@@ -1944,8 +1897,7 @@ def process_schema(doc, elem):
             process_node_schema(doc, schema, chld)
         elif chld.tag == 'edge':
             edge_name = chld.attrib['name']
-            node_names = chld.attrib['parent'].split('|')
-            for node_name in node_names:
+            for node_name in chld.attrib['parent'].split('|'):
                 if node_name == 'word':
                     schema = doc.t_schema
                 else:
@@ -1953,12 +1905,7 @@ def process_schema(doc, elem):
                 try:
                     edge_schema = schema.edge_by_name(edge_name)
                 except KeyError:
-                    # TODO add to markable level
-                    key = 'edge/%s/%s'%(node_name, edge_name)
-                    if key not in warn_undeclared:
-                        print("Undeclared edge schema: %s.%s" % (
-                            node_name, edge_name), file=sys.stderr)
-                        warn_undeclared.add(key)
+                    _warn_once('Undeclared edge schema: %s.%s' % (node_name, edge_name))
                     edge_schema = GenericEdges(edge_name,
                                                prop_name='auto_%s' % (edge_name,))
                     schema.add_edge(edge_schema)
@@ -1966,28 +1913,29 @@ def process_schema(doc, elem):
 
 
 def fill_attributes(elem, doc, encoding=None):
+    """Fill the attributes (and edges) of an already created object."""
     try:
         xml_id = elem.attrib[QNAME_XML_ID]
         obj = doc.object_by_id[xml_id]
         doc.clear_temp_id(obj)
     except KeyError:
-        if elem.tag in ['text', 'doc'] and not elem.getchildren():
+        if elem.tag in ['text', 'doc'] and len(elem) == 0:
             # Presumably already cleared, nothing to see
             pass
         else:
-            print("No ID: %s" % (elem,), file=sys.stderr)
+            _warn_once('No ID: %s' % (elem,))
         return
     if elem.tag == 'word':
         schema = doc.t_schema
     else:
         schema = doc.schema_by_name(elem.tag)
     schema.fill_from_xml(obj, elem, doc, encoding)
-    for chld in elem.getchildren():
+    for chld in elem:
         if chld.tag == 'word':
             fill_attributes(chld, doc, encoding)
         else:
             try:
-                c_schema = doc.schema_by_name(chld.tag)
+                doc.schema_by_name(chld.tag)
             except KeyError:
                 e_schema = schema.edge_by_name(chld.tag)
                 edges = e_schema.get_edges(obj, doc)
@@ -1997,10 +1945,9 @@ def fill_attributes(elem, doc, encoding=None):
                         val.append(att.unmap_attr(chld.attrib[att.name],
                                                   doc, encoding))
                     else:
-                        print("No val for %s.%s.%s" % (
+                        _warn_once('No val for %s.%s.%s' % (
                             schema.name, e_schema.name, att.name))
                         val.append(None)
-                # print e_schema.name, val
                 edges.append(val)
                 e_schema.set_edges(obj, edges, doc)
                 continue
